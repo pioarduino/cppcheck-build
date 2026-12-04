@@ -111,6 +111,31 @@ jobs:
           brew update
           brew install cmake pcre
 
+      # ── Locate static PCRE ──────────────────────────────────────────
+      # libpcre.so.3 (PCRE1) is not shipped by Fedora, Ubuntu 26.04 and
+      # other distros, so every Unix variant must link PCRE statically -
+      # like the Windows build already does via vcpkg.
+      - name: Locate static PCRE library
+        if: runner.os != 'Windows' && matrix.qemu != true
+        run: |
+          case "${{ matrix.artifact }}" in
+            cppcheck-macos-*)     PCRE_LIB="$(brew --prefix pcre)/lib/libpcre.a" ;;
+            cppcheck-linux-armv7) PCRE_LIB="$(arm-linux-gnueabihf-gcc -print-file-name=libpcre.a)" ;;
+            *)                    PCRE_LIB="$(gcc -print-file-name=libpcre.a)" ;;
+          esac
+          if [ ! -f "$PCRE_LIB" ]; then
+            case "${{ matrix.artifact }}" in
+              cppcheck-linux-armv7) PCRE_LIB="$(find /usr/lib/arm-linux-gnueabihf /usr/arm-linux-gnueabihf -name 'libpcre.a' 2>/dev/null | head -n1)" ;;
+              *)                     PCRE_LIB="$(find /usr/lib -name 'libpcre.a' 2>/dev/null | head -n1)" ;;
+            esac
+          fi
+          if [ ! -f "$PCRE_LIB" ]; then
+            echo "ERROR: static libpcre.a not found" >&2
+            exit 1
+          fi
+          echo "Using static PCRE: $PCRE_LIB"
+          echo "PCRE_STATIC_LIB=$PCRE_LIB" >> "$GITHUB_ENV"
+
       # ── Windows: MSVC toolchain + static PCRE ───────────────────────
       # Do not hard-code a Visual Studio generator: windows-latest moved to
       # Visual Studio 2026 (VS 18), where "Visual Studio 17 2022" no longer
@@ -151,6 +176,7 @@ jobs:
             -DBUILD_GUI=OFF \
             -DHAVE_RULES=ON \
             -DUSE_MATCHCOMPILER=yes \
+            -DPCRE_LIBRARY="$PCRE_STATIC_LIB" \
             -DFILESDIR=
 
       - name: Configure (Windows)
@@ -211,6 +237,28 @@ jobs:
             cppcheck-linux-arm64) echo "$INFO" | grep -Eq 'aarch64|arm64' ;;
           esac
 
+      - name: Verify self-contained binary (Unix native)
+        if: runner.os != 'Windows' && matrix.cross == false && matrix.qemu != true
+        working-directory: cppcheck-src
+        run: |
+          # PCRE must be linked statically: libpcre.so.3 is not shipped by
+          # Fedora, Ubuntu 26.04 and other distros. Running --version proves
+          # the binary has no missing library dependencies.
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            ldd out/cppcheck
+            if ldd out/cppcheck | grep -i pcre; then
+              echo "ERROR: cppcheck still links against a dynamic PCRE library" >&2
+              exit 1
+            fi
+          else
+            otool -L out/cppcheck
+            if otool -L out/cppcheck | grep -i pcre; then
+              echo "ERROR: cppcheck still links against a dynamic PCRE library" >&2
+              exit 1
+            fi
+          fi
+          ./out/cppcheck --version
+
       - name: Collect binary (Windows)
         if: runner.os == 'Windows'
         working-directory: cppcheck-src
@@ -263,6 +311,7 @@ jobs:
             -DBUILD_GUI=OFF \
             -DHAVE_RULES=ON \
             -DUSE_MATCHCOMPILER=yes \
+            -DPCRE_LIBRARY="$PCRE_STATIC_LIB" \
             -DDISABLE_DMAKE=ON \
             -DFILESDIR= \
             $EXTRA_CMAKE_FLAGS
@@ -292,6 +341,12 @@ jobs:
           ARCH_TAG=$(arm-linux-gnueabihf-readelf -A out/cppcheck | grep 'Tag_CPU_arch:' | head -1 | awk '{print $2}')
           echo "Tag_CPU_arch: ${ARCH_TAG}"
           test "$ARCH_TAG" = "v7"
+          # PCRE must be linked statically (cannot execute armhf binary here)
+          arm-linux-gnueabihf-readelf -d out/cppcheck | grep NEEDED
+          if arm-linux-gnueabihf-readelf -d out/cppcheck | grep -i pcre; then
+            echo "ERROR: cppcheck still links against a dynamic PCRE library" >&2
+            exit 1
+          fi
 
       # ── QEMU build (armv6) ────────────────────────────────────────────
       - name: Build in QEMU (armv6)
@@ -310,6 +365,16 @@ jobs:
           run: |
             cd /workspace
             git clone --depth 1 --branch "${{ env.CPPCHECK_VERSION }}" "${{ env.CPPCHECK_REPO }}" cppcheck-src
+            # Link PCRE statically: libpcre.so.3 is not available on all distros
+            PCRE_LIB="$(gcc -print-file-name=libpcre.a)"
+            if [ ! -f "$PCRE_LIB" ]; then
+              PCRE_LIB="$(find /usr/lib -name 'libpcre.a' 2>/dev/null | head -n1)"
+            fi
+            if [ ! -f "$PCRE_LIB" ]; then
+              echo "ERROR: static libpcre.a not found" >&2
+              exit 1
+            fi
+            echo "Using static PCRE: $PCRE_LIB"
             cmake -S cppcheck-src -B cppcheck-src/build \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_FLAGS="-O2 -DNDEBUG" \
@@ -317,6 +382,7 @@ jobs:
               -DBUILD_GUI=OFF \
               -DHAVE_RULES=ON \
               -DUSE_MATCHCOMPILER=yes \
+              -DPCRE_LIBRARY="$PCRE_LIB" \
               -DDISABLE_DMAKE=ON \
               -DFILESDIR=
             cmake --build cppcheck-src/build --config Release --parallel
@@ -328,6 +394,12 @@ jobs:
             cp -r cppcheck-src/platforms cppcheck-src/out/platforms
             file cppcheck-src/out/cppcheck
             readelf -A cppcheck-src/out/cppcheck | grep 'Tag_CPU_arch:'
+            # Self-contained check: no dynamic PCRE and the binary must run
+            if readelf -d cppcheck-src/out/cppcheck | grep -i pcre; then
+              echo "ERROR: cppcheck still links against a dynamic PCRE library" >&2
+              exit 1
+            fi
+            ./cppcheck-src/out/cppcheck --version
 
       # ── Upload ────────────────────────────────────────────────────────
       - name: Upload build artifact
@@ -383,14 +455,18 @@ jobs:
           body: |
             **Auto‑built Cppcheck ${{ needs.get-version.outputs.version }} portable binaries (with cfg & addons):**
 
+            All binaries are self-contained: PCRE is linked statically on every platform
+            (the Windows builds use vcpkg, the Unix builds link `libpcre.a`), so no PCRE
+            runtime library is required on the target system.
+
             | Archive | Arch | Method |
             |---------|------|--------|
-            | `cppcheck-linux-x64.tar.gz` | Linux x86_64 | native |
-            | `cppcheck-linux-arm64.tar.gz` | Linux aarch64 | native (ubuntu-24.04-arm) |
-            | `cppcheck-linux-armv7.tar.gz` | Linux ARMv7 | cross-compile (arm64) |
-            | `cppcheck-linux-armv6.tar.gz` | Linux ARMv6 | QEMU |
-            | `cppcheck-macos-x64.tar.gz` | macOS x86_64 | native |
-            | `cppcheck-macos-arm64.tar.gz` | macOS Apple Silicon | native |
+            | `cppcheck-linux-x64.tar.gz` | Linux x86_64 | native + static PCRE |
+            | `cppcheck-linux-arm64.tar.gz` | Linux aarch64 | native (ubuntu-24.04-arm) + static PCRE |
+            | `cppcheck-linux-armv7.tar.gz` | Linux ARMv7 | cross-compile (arm64) + static PCRE |
+            | `cppcheck-linux-armv6.tar.gz` | Linux ARMv6 | QEMU + static PCRE |
+            | `cppcheck-macos-x64.tar.gz` | macOS x86_64 | native + static PCRE |
+            | `cppcheck-macos-arm64.tar.gz` | macOS Apple Silicon | native + static PCRE |
             | `cppcheck-windows-x64.zip` | Windows x64 | native + static PCRE |
             | `cppcheck-windows-arm64.zip` | Windows ARM64 | native (windows-11-arm) + static PCRE |
 
