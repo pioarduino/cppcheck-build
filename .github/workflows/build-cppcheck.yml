@@ -94,15 +94,14 @@ jobs:
         if: runner.os == 'Linux' && matrix.cross == false && matrix.qemu != true
         run: |
           sudo apt-get update
-          sudo apt-get install -y git cmake g++ make libpcre3-dev
+          sudo apt-get install -y git cmake g++ make curl bzip2
 
       # ── Dependencies: cross-compile armhf on arm64 ─────────────────
       - name: Install dependencies (Linux cross armhf)
         if: matrix.cross == true
         run: |
-          sudo dpkg --add-architecture armhf
           sudo apt-get update
-          sudo apt-get install -y git cmake make crossbuild-essential-armhf libpcre3-dev:armhf
+          sudo apt-get install -y git cmake make crossbuild-essential-armhf curl bzip2
 
       # ── Dependencies: macOS ─────────────────────────────────────────
       - name: Install dependencies (macOS)
@@ -111,30 +110,42 @@ jobs:
           brew update
           brew install cmake pcre
 
-      # ── Locate static PCRE ──────────────────────────────────────────
+      # ── Static PCRE ─────────────────────────────────────────────────
       # libpcre.so.3 (PCRE1) is not shipped by Fedora, Ubuntu 26.04 and
-      # other distros, so every Unix variant must link PCRE statically -
-      # like the Windows build already does via vcpkg.
-      - name: Locate static PCRE library
-        if: runner.os != 'Windows' && matrix.qemu != true
+      # other distros - and libpcre3-dev no longer exists on ubuntu-latest -
+      # so PCRE is built from source as a static library on Linux, like the
+      # Windows build already does via vcpkg. macOS uses the static archive
+      # shipped in the Homebrew pcre bottle.
+      - name: Build static PCRE (Linux)
+        if: runner.os == 'Linux' && matrix.qemu != true
         run: |
-          case "${{ matrix.artifact }}" in
-            cppcheck-macos-*)     PCRE_LIB="$(brew --prefix pcre)/lib/libpcre.a" ;;
-            cppcheck-linux-armv7) PCRE_LIB="$(arm-linux-gnueabihf-gcc -print-file-name=libpcre.a)" ;;
-            *)                    PCRE_LIB="$(gcc -print-file-name=libpcre.a)" ;;
-          esac
-          if [ ! -f "$PCRE_LIB" ]; then
-            case "${{ matrix.artifact }}" in
-              cppcheck-linux-armv7) PCRE_LIB="$(find /usr/lib/arm-linux-gnueabihf /usr/arm-linux-gnueabihf -name 'libpcre.a' 2>/dev/null | head -n1)" ;;
-              *)                     PCRE_LIB="$(find /usr/lib -name 'libpcre.a' 2>/dev/null | head -n1)" ;;
-            esac
+          set -e
+          curl -fsSL -o pcre-8.45.tar.bz2 \
+            https://downloads.sourceforge.net/project/pcre/pcre/8.45/pcre-8.45.tar.bz2
+          echo "4dae6fdcd2bb0bb6c37b5f97c33c2be954da743985369cddac3546e3218bffb8  pcre-8.45.tar.bz2" | sha256sum -c
+          tar xf pcre-8.45.tar.bz2
+          cd pcre-8.45
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            export CC=arm-linux-gnueabihf-gcc
+            export CXX=arm-linux-gnueabihf-g++
           fi
-          if [ ! -f "$PCRE_LIB" ]; then
-            echo "ERROR: static libpcre.a not found" >&2
-            exit 1
-          fi
-          echo "Using static PCRE: $PCRE_LIB"
+          ./configure --prefix="$RUNNER_TEMP/pcre-install" \
+            --disable-shared --enable-static --disable-dependency-tracking \
+            --enable-utf --enable-unicode-properties
+          make -j"$(nproc)"
+          make install
+          PCRE_LIB="$RUNNER_TEMP/pcre-install/lib/libpcre.a"
+          test -f "$PCRE_LIB"
           echo "PCRE_STATIC_LIB=$PCRE_LIB" >> "$GITHUB_ENV"
+          echo "PCRE_STATIC_INC=$RUNNER_TEMP/pcre-install/include" >> "$GITHUB_ENV"
+
+      - name: Locate static PCRE library (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          PCRE_PREFIX="$(brew --prefix pcre)"
+          test -f "$PCRE_PREFIX/lib/libpcre.a"
+          echo "PCRE_STATIC_LIB=$PCRE_PREFIX/lib/libpcre.a" >> "$GITHUB_ENV"
+          echo "PCRE_STATIC_INC=$PCRE_PREFIX/include" >> "$GITHUB_ENV"
 
       # ── Windows: MSVC toolchain + static PCRE ───────────────────────
       # Do not hard-code a Visual Studio generator: windows-latest moved to
@@ -177,6 +188,7 @@ jobs:
             -DHAVE_RULES=ON \
             -DUSE_MATCHCOMPILER=yes \
             -DPCRE_LIBRARY="$PCRE_STATIC_LIB" \
+            -DPCRE_INCLUDE="$PCRE_STATIC_INC" \
             -DFILESDIR=
 
       - name: Configure (Windows)
@@ -312,6 +324,7 @@ jobs:
             -DHAVE_RULES=ON \
             -DUSE_MATCHCOMPILER=yes \
             -DPCRE_LIBRARY="$PCRE_STATIC_LIB" \
+            -DPCRE_INCLUDE="$PCRE_STATIC_INC" \
             -DDISABLE_DMAKE=ON \
             -DFILESDIR= \
             $EXTRA_CMAKE_FLAGS
@@ -359,21 +372,29 @@ jobs:
           dockerRunArgs: --volume "${{ github.workspace }}:/workspace"
           install: |
             apt-get update -y
-            apt-get install -y git g++ make libpcre3-dev file python3 python3-pip
+            apt-get install -y git g++ make curl bzip2 file python3 python3-pip
             # Install newer CMake for armv6 (Bullseye has only 3.18.4, but we need 3.22+)
             pip3 install cmake==3.22.6
           run: |
+            set -e
             cd /workspace
             git clone --depth 1 --branch "${{ env.CPPCHECK_VERSION }}" "${{ env.CPPCHECK_REPO }}" cppcheck-src
-            # Link PCRE statically: libpcre.so.3 is not available on all distros
-            PCRE_LIB="$(gcc -print-file-name=libpcre.a)"
-            if [ ! -f "$PCRE_LIB" ]; then
-              PCRE_LIB="$(find /usr/lib -name 'libpcre.a' 2>/dev/null | head -n1)"
-            fi
-            if [ ! -f "$PCRE_LIB" ]; then
-              echo "ERROR: static libpcre.a not found" >&2
-              exit 1
-            fi
+            # Build PCRE 8.45 as a static library: libpcre.so.3 is not
+            # available on all distros (and libpcre3-dev may not exist).
+            curl -fsSL -o pcre-8.45.tar.bz2 \
+              https://downloads.sourceforge.net/project/pcre/pcre/8.45/pcre-8.45.tar.bz2
+            echo "4dae6fdcd2bb0bb6c37b5f97c33c2be954da743985369cddac3546e3218bffb8  pcre-8.45.tar.bz2" | sha256sum -c
+            tar xf pcre-8.45.tar.bz2
+            cd pcre-8.45
+            ./configure --prefix=/tmp/pcre-install \
+              --disable-shared --enable-static --disable-dependency-tracking \
+              --enable-utf --enable-unicode-properties
+            make -j"$(nproc)"
+            make install
+            cd /workspace
+            PCRE_LIB=/tmp/pcre-install/lib/libpcre.a
+            PCRE_INC=/tmp/pcre-install/include
+            test -f "$PCRE_LIB"
             echo "Using static PCRE: $PCRE_LIB"
             cmake -S cppcheck-src -B cppcheck-src/build \
               -DCMAKE_BUILD_TYPE=Release \
@@ -383,6 +404,7 @@ jobs:
               -DHAVE_RULES=ON \
               -DUSE_MATCHCOMPILER=yes \
               -DPCRE_LIBRARY="$PCRE_LIB" \
+              -DPCRE_INCLUDE="$PCRE_INC" \
               -DDISABLE_DMAKE=ON \
               -DFILESDIR=
             cmake --build cppcheck-src/build --config Release --parallel
