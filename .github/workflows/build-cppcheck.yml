@@ -128,8 +128,12 @@ jobs:
           if [ "${{ matrix.cross }}" = "true" ]; then
             export CC=arm-linux-gnueabihf-gcc
             export CXX=arm-linux-gnueabihf-g++
+            HOST_FLAG="--host=arm-linux-gnueabihf"
+          else
+            HOST_FLAG=""
           fi
           ./configure --prefix="$RUNNER_TEMP/pcre-install" \
+            $HOST_FLAG \
             --disable-shared --enable-static --disable-dependency-tracking \
             --enable-utf --enable-unicode-properties
           make -j"$(nproc)"
